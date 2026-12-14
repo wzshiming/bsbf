@@ -26,14 +26,16 @@ type TrimFunc func(a []byte) []byte
 // BSBF performs binary search over a file (or byte slice) whose lines are
 // sorted by key.
 //
-// It is safe for concurrent use. Iterators, and the keys and values they
-// return, point into the mapping of the file they were read from.
+// It is safe for concurrent use, and searches take no lock. Iterators, and
+// the keys and values they return, point into the mapping of the file they
+// were read from.
 //
 // Reload and Sort replace that mapping but keep the old one mapped, so keys
 // and values already obtained stay readable; Next and Previous on an older
-// iterator report false. Close releases every mapping, current and old: after
-// it Key and Value on older iterators return nil, and any key or value slice
-// obtained before must no longer be used.
+// iterator report false. Close waits for running searches and releases
+// every mapping, current and old: after it Key and Value on older iterators
+// return nil, and any key or value slice obtained before must no longer be
+// used.
 type BSBF struct {
 	cmpFunc    CmpFunc
 	keySepFunc KeySepFunc
@@ -45,33 +47,47 @@ type BSBF struct {
 
 	bufSize int64
 
-	// cacheRoot is the root of the cached bisection tree; nil when empty.
-	// It is read and filled lock-free under the read lock, and reset under
-	// the write lock.
-	cacheRoot  atomic.Pointer[searchCacheItem]
 	cacheLevel int
 
-	file *os.File
-	// raw is the whole loaded file; data is raw after trimFunc.
-	raw  []byte
+	// data is only used to pass WithData to NewBSBF.
 	data []byte
-
-	// cur is the current file mapping; retired holds mappings replaced by
-	// Reload or Sort, which stay mapped until Close.
-	cur     *mapping
-	retired []*mapping
 
 	// static is true when data was given directly instead of loaded from path.
 	static bool
-	loaded bool
-	// gen is bumped whenever the mapping is dropped, invalidating iterators.
-	gen uint64
 
-	// mut guards the mapping: readers hold it shared, while loading,
-	// closing and replacing the file take it exclusively.
-	mut sync.RWMutex
+	// st is the loaded file, nil until it is loaded. It is read lock-free;
+	// readers register in rd so that Close can wait for them.
+	st atomic.Pointer[state]
+	rd readers
+
+	// mut serializes loading, reloading and closing; searches do not take it.
+	mut  sync.Mutex
+	file *os.File
+	// retired holds mappings replaced by Reload or Sort, which stay mapped
+	// until Close.
+	retired []*mapping
+
 	// sortMut serializes Sort calls; searches keep running while sorting.
 	sortMut sync.Mutex
+}
+
+// state is one immutable snapshot of the loaded data.
+type state struct {
+	// raw is the whole file; data is raw after trimFunc.
+	raw  []byte
+	data []byte
+	// m is the file mapping; nil for static data.
+	m *mapping
+
+	// cacheRoot is the root of the cached bisection tree, filled lock-free.
+	cacheRoot atomic.Pointer[searchCacheItem]
+}
+
+// mapping is one memory mapping of the file.
+type mapping struct {
+	mm mmap.MMap
+	// released is set before mm is unmapped.
+	released atomic.Bool
 }
 
 type Option func(*BSBF)
@@ -126,20 +142,6 @@ func WithData(data []byte) Option {
 	}
 }
 
-// mapping is one memory mapping of the file.
-type mapping struct {
-	mm mmap.MMap
-	// released is set once mm has been unmapped.
-	released atomic.Bool
-}
-
-// ErrNoPath is returned by Sort when the BSBF was not created from a file.
-var ErrNoPath = errors.New("bsbf: no file path, nothing to sort")
-
-// ErrTrimNotSubslice is returned by Sort when the TrimFunc did not return a
-// subslice of its input, so the trimmed-off parts cannot be preserved.
-var ErrTrimNotSubslice = errors.New("bsbf: TrimFunc must return a subslice of its input to sort")
-
 func NewBSBF(opts ...Option) *BSBF {
 	b := &BSBF{
 		cmpFunc:    Compare,
@@ -158,11 +160,23 @@ func NewBSBF(opts ...Option) *BSBF {
 	// Data given directly (or no path at all) is static: it is never
 	// loaded from, reloaded from or closed against a file.
 	b.static = b.data != nil || b.path == ""
-	if b.static && b.trimFunc != nil {
-		b.data = b.trimFunc(b.data)
+	if b.static {
+		data := b.data
+		if b.trimFunc != nil {
+			data = b.trimFunc(data)
+		}
+		b.st.Store(&state{raw: b.data, data: data})
+		b.data = nil
 	}
 	return b
 }
+
+// ErrNoPath is returned by Sort when the BSBF was not created from a file.
+var ErrNoPath = errors.New("bsbf: no file path, nothing to sort")
+
+// ErrTrimNotSubslice is returned by Sort when the TrimFunc did not return a
+// subslice of its input, so the trimmed-off parts cannot be preserved.
+var ErrTrimNotSubslice = errors.New("bsbf: TrimFunc must return a subslice of its input to sort")
 
 // Sort sorts the file in place by key, using external merge sort with
 // sizeFile lines per intermediate chunk. Searches keep being served from the
@@ -218,19 +232,19 @@ func (b *BSBF) Sort(sizeFile int) error {
 	return syncDir(filepath.Dir(b.path))
 }
 
-// sortTo writes the sorted contents to path, holding the read lock only.
+// sortTo writes the sorted contents to path, as a reader.
 func (b *BSBF) sortTo(path string, sizeFile int) error {
-	err := b.rlockLoaded()
+	st, c, err := b.acquire()
 	if err != nil {
 		return err
 	}
-	defer b.mut.RUnlock()
+	defer b.rd.leave(c)
 
-	prefix, suffix, err := trimmedParts(b.raw, b.data)
+	prefix, suffix, err := trimmedParts(st.raw, st.data)
 	if err != nil {
 		return err
 	}
-	return sortSource(path, b.data, b.lineSep, sizeFile, b.keySepFunc, b.cmpFunc, prefix, suffix)
+	return sortSource(path, st.data, b.lineSep, sizeFile, b.keySepFunc, b.cmpFunc, prefix, suffix)
 }
 
 // trimmedParts returns what trimFunc cut off before and after data, which
@@ -249,11 +263,11 @@ func trimmedParts(raw, data []byte) ([]byte, []byte, error) {
 
 // Reload drops the current mapping and maps the file again.
 func (b *BSBF) Reload() error {
-	b.mut.Lock()
-	defer b.mut.Unlock()
 	if b.static {
 		return nil
 	}
+	b.mut.Lock()
+	defer b.mut.Unlock()
 
 	err := b.retire()
 	if err != nil {
@@ -263,21 +277,28 @@ func (b *BSBF) Reload() error {
 }
 
 // Close releases every file mapping, including those kept by Reload and
-// Sort. A later Search maps the file again.
+// Sort, once running searches are done. A later Search maps the file again.
 func (b *BSBF) Close() error {
+	if b.static {
+		return nil
+	}
 	b.mut.Lock()
 	defer b.mut.Unlock()
-	return b.close()
-}
 
-// close must be called with b.mut held.
-func (b *BSBF) close() error {
 	err := b.retire()
+	if len(b.retired) == 0 {
+		return err
+	}
 
-	var errs []error
-	errs = append(errs, err)
+	// Mark the mappings released before waiting, so readers arriving after
+	// the wait starts see the mark instead of reading them.
 	for _, m := range b.retired {
 		m.released.Store(true)
+	}
+	b.rd.wait()
+
+	errs := []error{err}
+	for _, m := range b.retired {
 		if m.mm != nil {
 			errs = append(errs, m.mm.Unmap())
 		}
@@ -286,22 +307,16 @@ func (b *BSBF) close() error {
 	return errors.Join(errs...)
 }
 
-// retire drops the current mapping without unmapping it, so keys and values
-// already handed out stay readable until close. It must be called with b.mut
-// held.
+// retire unpublishes the current mapping without unmapping it, so keys and
+// values already handed out stay readable until Close. It must be called
+// with b.mut held.
 func (b *BSBF) retire() error {
-	if b.static || !b.loaded {
+	st := b.st.Load()
+	if b.static || st == nil {
 		return nil
 	}
-
-	b.raw = nil
-	b.data = nil
-	b.loaded = false
-	b.gen++
-	b.resetCache()
-
-	b.retired = append(b.retired, b.cur)
-	b.cur = nil
+	b.st.Store(nil)
+	b.retired = append(b.retired, st.m)
 
 	var err error
 	if b.file != nil {
@@ -311,32 +326,34 @@ func (b *BSBF) retire() error {
 	return err
 }
 
-func (b *BSBF) resetCache() {
-	b.cacheRoot.Store(nil)
-}
-
-// rlockLoaded takes the read lock with the file loaded. On success the
-// caller must release it with b.mut.RUnlock.
-func (b *BSBF) rlockLoaded() error {
+// acquire registers a reader and returns the loaded state. On success the
+// caller must call b.rd.leave with the returned counter once done reading.
+func (b *BSBF) acquire() (*state, *atomic.Int64, error) {
+	if b.static {
+		// Static data is never released: no need to register.
+		return b.st.Load(), nil, nil
+	}
 	for {
-		b.mut.RLock()
-		if b.static || b.loaded {
-			return nil
+		c := b.rd.enter()
+		if st := b.st.Load(); st != nil {
+			return st, c, nil
 		}
-		b.mut.RUnlock()
+		// Not loaded: never hold a reader registration while taking the
+		// mutex, as Close waits for readers with it held.
+		b.rd.leave(c)
 
 		b.mut.Lock()
 		err := b.loadFile()
 		b.mut.Unlock()
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
 }
 
 // loadFile must be called with b.mut held.
 func (b *BSBF) loadFile() error {
-	if b.static || b.loaded {
+	if b.static || b.st.Load() != nil {
 		return nil
 	}
 
@@ -367,37 +384,37 @@ func (b *BSBF) loadFile() error {
 		data = []byte{}
 	}
 
-	b.raw = data
+	st := &state{
+		raw:  data,
+		data: data,
+		m:    &mapping{mm: m},
+	}
 	if b.trimFunc != nil {
-		data = b.trimFunc(data)
+		st.data = b.trimFunc(data)
 	}
 
-	b.data = data
 	b.file = f
-	b.cur = &mapping{mm: m}
-	b.loaded = true
-	b.resetCache()
+	b.st.Store(st)
 	return nil
 }
 
 // Search returns an iterator at the first line whose key equals key.
 // Use Next on it to visit further lines with the same key.
 func (b *BSBF) Search(key []byte) (*Iterator, bool, error) {
-	err := b.rlockLoaded()
+	st, c, err := b.acquire()
 	if err != nil {
 		return nil, false, err
 	}
-	defer b.mut.RUnlock()
+	defer b.rd.leave(c)
 
-	r, k, v, ok := b.search(key)
+	r, k, v, ok := b.search(st, key)
 	if !ok {
 		return nil, false, nil
 	}
 	iter := &Iterator{
-		b:   b,
-		m:   b.cur,
-		gen: b.gen,
-		r:   r,
+		b:  b,
+		st: st,
+		r:  r,
 		kv: keyAndValue{
 			key:   k,
 			value: v,
