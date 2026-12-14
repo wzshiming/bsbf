@@ -86,3 +86,25 @@ func BenchmarkParallelBSBF(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkSort(b *testing.B) {
+	var buf bytes.Buffer
+	for i := 0; i < 200000; i++ {
+		k := strconv.Itoa((i * 7919) % 200000)
+		buf.WriteString(k)
+		buf.Write(keySep)
+		buf.WriteString("value-")
+		buf.WriteString(k)
+		buf.Write(lineSep)
+	}
+	data := buf.Bytes()
+	out := b.TempDir() + "/sorted"
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		err := sortSource(out, data, lineSep, 1<<14, KeySeparator(keySep), Compare)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
