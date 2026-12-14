@@ -1,9 +1,12 @@
 package bsbf
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
+	"container/heap"
 	"encoding/binary"
+	"errors"
 	"io"
 	"os"
 	"slices"
@@ -19,6 +22,9 @@ func getLine(data []byte, off int, lineSep []byte) (int, []byte) {
 }
 
 func sortSource(path string, data []byte, lineSep []byte, sizeFile int, keySep KeySepFunc, cmpFunc CmpFunc) error {
+	if len(lineSep) == 0 {
+		return errors.New("bsbf: empty line separator")
+	}
 	s := sorter{
 		cmpFunc: cmpFunc,
 		lineSep: lineSep,
@@ -26,6 +32,7 @@ func sortSource(path string, data []byte, lineSep []byte, sizeFile int, keySep K
 		path:    path,
 		data:    data,
 	}
+	defer s.cleanup()
 
 	err := s.sliceSort(sizeFile)
 	if err != nil {
@@ -44,60 +51,57 @@ type sorter struct {
 
 	tmpCacheKeyIndex []keyIndex
 	sortFiles        []*os.File
+	encBuf           []byte
 }
 
+// keyIndex points at a line's content in data, without its separator.
 type keyIndex struct {
 	Range Range
 	Key   []byte
 }
 
-func (k *keyIndex) Encode(w io.Writer) error {
-	err := binary.Write(w, binary.BigEndian, int64(len(k.Key)))
+// Encode writes k as uvarint(len(key)) key uvarint(begin) uvarint(end).
+func (k *keyIndex) Encode(w io.Writer, buf []byte) ([]byte, error) {
+	buf = buf[:0]
+	buf = binary.AppendUvarint(buf, uint64(len(k.Key)))
+	buf = append(buf, k.Key...)
+	buf = binary.AppendUvarint(buf, uint64(k.Range.Begin))
+	buf = binary.AppendUvarint(buf, uint64(k.Range.End))
+	_, err := w.Write(buf)
+	return buf, err
+}
+
+// Decode reads a keyIndex written by Encode, reusing k.Key's storage.
+func (k *keyIndex) Decode(r *bufio.Reader) error {
+	n, err := binary.ReadUvarint(r)
 	if err != nil {
 		return err
 	}
-
-	_, err = w.Write(k.Key)
+	k.Key = slices.Grow(k.Key[:0], int(n))[:n]
+	_, err = io.ReadFull(r, k.Key)
 	if err != nil {
-		return err
+		return unexpectedEOF(err)
 	}
 
-	err = binary.Write(w, binary.BigEndian, k.Range.Begin)
+	begin, err := binary.ReadUvarint(r)
 	if err != nil {
-		return err
+		return unexpectedEOF(err)
 	}
-
-	err = binary.Write(w, binary.BigEndian, k.Range.End)
+	end, err := binary.ReadUvarint(r)
 	if err != nil {
-		return err
+		return unexpectedEOF(err)
 	}
-
+	k.Range.Begin = int64(begin)
+	k.Range.End = int64(end)
 	return nil
 }
 
-func (k *keyIndex) Decode(r io.Reader) error {
-	var count int64
-	err := binary.Read(r, binary.BigEndian, &count)
-	if err != nil {
-		return err
+// unexpectedEOF turns io.EOF in the middle of a record into io.ErrUnexpectedEOF.
+func unexpectedEOF(err error) error {
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
 	}
-	k.Key = make([]byte, count)
-	_, err = io.ReadFull(r, k.Key)
-	if err != nil {
-		return err
-	}
-
-	err = binary.Read(r, binary.BigEndian, &k.Range.Begin)
-	if err != nil {
-		return err
-	}
-
-	err = binary.Read(r, binary.BigEndian, &k.Range.End)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return err
 }
 
 func (s *sorter) insert(r Range, k []byte) {
@@ -107,24 +111,38 @@ func (s *sorter) insert(r Range, k []byte) {
 	})
 }
 
+func (s *sorter) cleanup() {
+	for _, file := range s.sortFiles {
+		_ = file.Close()
+		_ = os.Remove(file.Name())
+	}
+	s.sortFiles = nil
+}
+
 func (s *sorter) saveFile() error {
 	if len(s.tmpCacheKeyIndex) == 0 {
 		return nil
 	}
 
-	slices.SortFunc(s.tmpCacheKeyIndex, func(a, b keyIndex) int {
+	slices.SortStableFunc(s.tmpCacheKeyIndex, func(a, b keyIndex) int {
 		return s.cmpFunc(a.Key, b.Key)
 	})
 
-	tmpFile := s.path + ".index.gz." + strconv.FormatInt(int64(len(s.sortFiles)), 10)
+	tmpFile := s.path + ".index.gz." + strconv.Itoa(len(s.sortFiles))
 	w, err := os.OpenFile(tmpFile, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
 	}
+	// Track the file right away so cleanup removes it on any error below.
+	s.sortFiles = append(s.sortFiles, w)
 
-	enc := gzip.NewWriter(w)
-	for _, k := range s.tmpCacheKeyIndex {
-		err = k.Encode(enc)
+	bw := bufio.NewWriterSize(w, 256*1024)
+	enc, err := gzip.NewWriterLevel(bw, gzip.BestSpeed)
+	if err != nil {
+		return err
+	}
+	for i := range s.tmpCacheKeyIndex {
+		s.encBuf, err = s.tmpCacheKeyIndex[i].Encode(enc, s.encBuf)
 		if err != nil {
 			return err
 		}
@@ -133,29 +151,26 @@ func (s *sorter) saveFile() error {
 	if err != nil {
 		return err
 	}
-
-	err = w.Sync()
+	err = bw.Flush()
 	if err != nil {
 		return err
 	}
+
 	s.tmpCacheKeyIndex = s.tmpCacheKeyIndex[:0]
-	s.sortFiles = append(s.sortFiles, w)
 	return nil
 }
 
 func (s *sorter) sliceSort(sizeFile int) error {
-	var (
-		line []byte
-	)
+	var line []byte
 	for off := 0; off != len(s.data); {
 		beginOff := off
 		off, line = getLine(s.data, off, s.lineSep)
-		if len(s.lineSep) == 0 {
-			break
-		}
+
+		// Only the content is recorded; the separator is re-added on output,
+		// so a last line without one still ends up terminated.
 		r := Range{
 			Begin: int64(beginOff),
-			End:   int64(off),
+			End:   int64(beginOff + len(line)),
 		}
 
 		k, _ := s.keySep(line)
@@ -170,91 +185,109 @@ func (s *sorter) sliceSort(sizeFile int) error {
 		}
 	}
 
-	err := s.saveFile()
-	if err != nil {
-		return err
-	}
-	return nil
+	return s.saveFile()
 }
 
-func (s *sorter) mergeSort() error {
-	if len(s.sortFiles) == 0 {
-		return nil
-	}
-	defer func() {
-		for _, file := range s.sortFiles {
-			file.Close()
-			os.Remove(file.Name())
-		}
-	}()
+type mergeItem struct {
+	kv     keyIndex
+	reader *bufio.Reader
+	// run is the index of the source chunk; ties are broken by it so equal
+	// keys keep their original order.
+	run int
+}
 
+type mergeHeap struct {
+	items   []*mergeItem
+	cmpFunc CmpFunc
+}
+
+func (h *mergeHeap) Len() int { return len(h.items) }
+
+func (h *mergeHeap) Less(i, j int) bool {
+	c := h.cmpFunc(h.items[i].kv.Key, h.items[j].kv.Key)
+	if c != 0 {
+		return c < 0
+	}
+	return h.items[i].run < h.items[j].run
+}
+
+func (h *mergeHeap) Swap(i, j int) { h.items[i], h.items[j] = h.items[j], h.items[i] }
+
+func (h *mergeHeap) Push(x any) { h.items = append(h.items, x.(*mergeItem)) }
+
+func (h *mergeHeap) Pop() any {
+	n := len(h.items)
+	x := h.items[n-1]
+	h.items = h.items[:n-1]
+	return x
+}
+
+func (s *sorter) mergeSort() (err error) {
 	w, err := os.OpenFile(s.path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
 	}
-	defer w.Close()
+	defer func() {
+		cerr := w.Close()
+		if err == nil {
+			err = cerr
+		}
+	}()
 
-	keyIndexes := make([]*keyIndex, len(s.sortFiles))
-	readers := make([]*gzip.Reader, 0, len(s.sortFiles))
+	h := &mergeHeap{
+		items:   make([]*mergeItem, 0, len(s.sortFiles)),
+		cmpFunc: s.cmpFunc,
+	}
 
 	for i, f := range s.sortFiles {
 		_, err = f.Seek(0, io.SeekStart)
 		if err != nil {
 			return err
 		}
-		reader, err := gzip.NewReader(f)
+		gz, err := gzip.NewReader(bufio.NewReaderSize(f, 64*1024))
 		if err != nil {
 			return err
 		}
-		readers = append(readers, reader)
-
-		var kv keyIndex
-		err = kv.Decode(reader)
+		item := &mergeItem{
+			reader: bufio.NewReaderSize(gz, 64*1024),
+			run:    i,
+		}
+		err = item.kv.Decode(item.reader)
 		if err != nil {
-
 			return err
 		}
-		keyIndexes[i] = &kv
+		h.items = append(h.items, item)
 	}
+	heap.Init(h)
 
-	for {
-		var (
-			minKey   []byte
-			minIndex = -1
-		)
-		for i, kv := range keyIndexes {
-			if kv == nil {
-				continue
-			}
-			if minKey == nil {
-				minKey = kv.Key
-				minIndex = i
-			} else if s.cmpFunc(kv.Key, minKey) == -1 {
-				minKey = kv.Key
-				minIndex = i
-			}
-		}
-		if minIndex == -1 || keyIndexes[minIndex] == nil {
-			break
-		}
+	bw := bufio.NewWriterSize(w, 1024*1024)
+	for h.Len() != 0 {
+		item := h.items[0]
 
-		r := keyIndexes[minIndex].Range
-		_, err = w.Write(s.data[r.Begin:r.End])
+		r := item.kv.Range
+		_, err = bw.Write(s.data[r.Begin:r.End])
+		if err != nil {
+			return err
+		}
+		_, err = bw.Write(s.lineSep)
 		if err != nil {
 			return err
 		}
 
-		var kv keyIndex
-		err := kv.Decode(readers[minIndex])
+		err = item.kv.Decode(item.reader)
 		if err != nil {
 			if err == io.EOF {
-				keyIndexes[minIndex] = nil
+				heap.Pop(h)
 				continue
 			}
 			return err
 		}
-		keyIndexes[minIndex] = &kv
+		heap.Fix(h, 0)
 	}
 
-	return nil
+	err = bw.Flush()
+	if err != nil {
+		return err
+	}
+	return w.Sync()
 }

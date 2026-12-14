@@ -1,8 +1,10 @@
 package bsbf
 
 import (
+	"errors"
+	"fmt"
 	"os"
-	"path"
+	"path/filepath"
 	"sync"
 
 	"github.com/edsrzf/mmap-go"
@@ -36,6 +38,10 @@ type BSBF struct {
 	mmap mmap.MMap
 	file *os.File
 	data []byte
+
+	// static is true when data was given directly instead of loaded from path.
+	static bool
+	loaded bool
 
 	mut sync.Mutex
 }
@@ -96,6 +102,9 @@ func WithData(data []byte) Option {
 	}
 }
 
+// ErrNoPath is returned by Sort when the BSBF was not created from a file.
+var ErrNoPath = errors.New("bsbf: no file path, nothing to sort")
+
 func NewBSBF(opts ...Option) *BSBF {
 	b := &BSBF{
 		cmpFunc:    Compare,
@@ -107,83 +116,123 @@ func NewBSBF(opts ...Option) *BSBF {
 		opt(b)
 	}
 
-	if b.trimFunc != nil {
+	if b.bufSize <= 0 {
+		b.bufSize = 2 * 1024
+	}
+
+	// Data given directly (or no path at all) is static: it is never
+	// loaded from, reloaded from or closed against a file.
+	b.static = b.data != nil || b.path == ""
+	if b.static && b.trimFunc != nil {
 		b.data = b.trimFunc(b.data)
 	}
 	return b
 }
 
+// Sort sorts the file in place by key, using external merge sort with
+// sizeFile lines per intermediate chunk.
 func (b *BSBF) Sort(sizeFile int) error {
+	if b.static {
+		return ErrNoPath
+	}
+	if sizeFile <= 0 {
+		return fmt.Errorf("bsbf: invalid sort chunk size %d", sizeFile)
+	}
+	if len(b.lineSep) == 0 {
+		return errors.New("bsbf: empty line separator")
+	}
+
 	b.mut.Lock()
 	defer b.mut.Unlock()
+
 	err := b.loadFile()
 	if err != nil {
 		return err
 	}
 
-	if b.mmap == nil {
-		return nil
+	info, err := os.Stat(b.path)
+	if err != nil {
+		return err
 	}
 
-	dir := path.Join(path.Dir(b.path), ".bsbf-tmp")
-	err = os.MkdirAll(dir, 0700)
+	dir, err := os.MkdirTemp(filepath.Dir(b.path), ".bsbf-tmp-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(dir)
 
-	newFile := path.Join(dir, path.Base(b.path))
+	newFile := filepath.Join(dir, filepath.Base(b.path))
 	err = sortSource(newFile, b.data, b.lineSep, sizeFile, b.keySepFunc, b.cmpFunc)
 	if err != nil {
 		return err
 	}
 
-	_ = b.Close()
-
-	err = os.Rename(newFile, b.path)
+	err = os.Chmod(newFile, info.Mode().Perm())
 	if err != nil {
 		return err
 	}
-	return nil
+
+	err = b.close()
+	if err != nil {
+		return err
+	}
+
+	return os.Rename(newFile, b.path)
 }
 
+// Reload drops the current mapping and maps the file again.
 func (b *BSBF) Reload() error {
 	b.mut.Lock()
 	defer b.mut.Unlock()
-	if b.mmap == nil {
+	if b.static {
 		return nil
 	}
 
-	if b.data != nil {
-		_ = b.Close()
+	err := b.close()
+	if err != nil {
+		return err
 	}
 	return b.loadFile()
 }
 
+// Close releases the file mapping. A later Search maps the file again.
 func (b *BSBF) Close() error {
 	b.mut.Lock()
 	defer b.mut.Unlock()
-	if b.mmap == nil {
+	return b.close()
+}
+
+// close must be called with b.mut held.
+func (b *BSBF) close() error {
+	if b.static || !b.loaded {
 		return nil
 	}
 
-	err := b.mmap.Unmap()
-	if err != nil {
-		return err
-	}
+	b.data = nil
+	b.loaded = false
+	b.resetCache()
 
-	err = b.file.Close()
-	if err != nil {
-		return err
+	var errs []error
+	if b.mmap != nil {
+		errs = append(errs, b.mmap.Unmap())
+		b.mmap = nil
 	}
-
-	b.mmap = nil
-	b.file = nil
-	return nil
+	if b.file != nil {
+		errs = append(errs, b.file.Close())
+		b.file = nil
+	}
+	return errors.Join(errs...)
 }
 
+func (b *BSBF) resetCache() {
+	if b.cache != nil {
+		b.cache = make(map[int64]*searchCacheItem)
+	}
+}
+
+// loadFile must be called with b.mut held.
 func (b *BSBF) loadFile() error {
-	if b.data != nil {
+	if b.static || b.loaded {
 		return nil
 	}
 
@@ -192,13 +241,28 @@ func (b *BSBF) loadFile() error {
 		return err
 	}
 
-	m, err := mmap.Map(f, mmap.RDONLY, 0)
+	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
 		return err
 	}
 
-	data := []byte(m)
+	var (
+		m    mmap.MMap
+		data []byte
+	)
+	if info.Size() != 0 {
+		// mmap refuses zero-length mappings; an empty file is just empty data.
+		m, err = mmap.Map(f, mmap.RDONLY, 0)
+		if err != nil {
+			_ = f.Close()
+			return err
+		}
+		data = []byte(m)
+	} else {
+		data = []byte{}
+	}
+
 	if b.trimFunc != nil {
 		data = b.trimFunc(data)
 	}
@@ -206,9 +270,10 @@ func (b *BSBF) loadFile() error {
 	b.data = data
 	b.file = f
 	b.mmap = m
+	b.loaded = true
+	b.resetCache()
 	return nil
 }
-
 func (b *BSBF) Search(key []byte) (*Iterator, bool, error) {
 	b.mut.Lock()
 	defer b.mut.Unlock()
