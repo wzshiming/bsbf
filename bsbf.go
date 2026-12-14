@@ -160,6 +160,10 @@ func NewBSBF(opts ...Option) *BSBF {
 	// Data given directly (or no path at all) is static: it is never
 	// loaded from, reloaded from or closed against a file.
 	b.static = b.data != nil || b.path == ""
+	if !b.static {
+		// Static data is never closed, so it needs no reader tracking.
+		b.rd.init()
+	}
 	if b.static {
 		data := b.data
 		if b.trimFunc != nil {

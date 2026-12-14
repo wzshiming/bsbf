@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -127,5 +128,34 @@ func TestSortRejectsCopyingTrim(t *testing.T) {
 	got, _ := os.ReadFile(p)
 	if string(got) != in {
 		t.Fatalf("file changed to %q", got)
+	}
+}
+
+// TestSearchValueFromCache checks values of lines found through cached
+// nodes, which keep no value and split the line again on a hit.
+func TestSearchValueFromCache(t *testing.T) {
+	for _, sep := range []string{"\n", "\r\n", "||"} {
+		lines := []string{"a 1", "b 2 two", "c", "d 4"}
+		for _, trailing := range []bool{false, true} {
+			data := strings.Join(lines, sep)
+			if trailing {
+				data += sep
+			}
+			for _, level := range []int{0, 2, -1} {
+				b := NewBSBF(WithData([]byte(data)), WithLineSep([]byte(sep)), WithCacheLevel(level))
+				// Twice, so the second round is served from the cache.
+				for round := 0; round < 2; round++ {
+					for _, want := range [][2]string{{"a", "1"}, {"b", "2 two"}, {"c", ""}, {"d", "4"}} {
+						iter, ok, err := b.Search([]byte(want[0]))
+						if err != nil || !ok {
+							t.Fatalf("sep %q level %d: %s not found (%v)", sep, level, want[0], err)
+						}
+						if got := string(iter.Value()); got != want[1] {
+							t.Fatalf("sep %q trailing %v level %d round %d: %s = %q, want %q", sep, trailing, level, round, want[0], got, want[1])
+						}
+					}
+				}
+			}
+		}
 	}
 }
