@@ -2,4 +2,6 @@ module github.com/wzshiming/bsbf
 
 go 1.22
 
-require github.com/wzshiming/mmap v0.0.0-20240828053757-24ae22de0325
+require github.com/edsrzf/mmap-go v1.2.0
+
+require golang.org/x/sys v0.0.0-20211216021012-1d35b9e2eb4e // indirect
