@@ -5,7 +5,7 @@ import (
 	"path"
 	"sync"
 
-	"github.com/wzshiming/mmap"
+	"github.com/edsrzf/mmap-go"
 )
 
 type Range struct {
@@ -33,7 +33,7 @@ type BSBF struct {
 	cache      map[int64]*searchCacheItem
 	cacheLevel int
 
-	mmap *mmap.MMap
+	mmap mmap.MMap
 	file *os.File
 	data []byte
 
@@ -167,7 +167,7 @@ func (b *BSBF) Close() error {
 		return nil
 	}
 
-	err := b.mmap.Close()
+	err := b.mmap.Unmap()
 	if err != nil {
 		return err
 	}
@@ -192,12 +192,13 @@ func (b *BSBF) loadFile() error {
 		return err
 	}
 
-	m, err := mmap.Map(f, mmap.RDONLY)
+	m, err := mmap.Map(f, mmap.RDONLY, 0)
 	if err != nil {
+		_ = f.Close()
 		return err
 	}
 
-	data := m.Data()
+	data := []byte(m)
 	if b.trimFunc != nil {
 		data = b.trimFunc(data)
 	}
