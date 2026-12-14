@@ -52,6 +52,10 @@ type BSBF struct {
 
 	cacheLevel int
 
+	// randomAccess is whether to advise the kernel that the file is read
+	// at random.
+	randomAccess bool
+
 	// data is only used to pass WithData to NewBSBF.
 	data []byte
 
@@ -81,6 +85,10 @@ type state struct {
 	data []byte
 	// m is the file mapping; nil for static data.
 	m *mapping
+	// adv is the mapping to give access advice on, and data starts at
+	// adv[advOff:]; nil if data is not a file mapping.
+	adv    []byte
+	advOff int64
 
 	// cacheRoot is the root of the cached bisection tree, filled lock-free.
 	cacheRoot atomic.Pointer[searchCacheItem]
@@ -130,6 +138,23 @@ func WithTrimFunc(t TrimFunc) Option {
 func WithCacheLevel(b int) Option {
 	return func(o *BSBF) {
 		o.cacheLevel = b
+	}
+}
+
+// WithRandomAccess advises the kernel that the file is read at random, so
+// that a page fault reads only that page instead of reading ahead the pages
+// after it. Range, Prefix, Next, Previous and Sort then ask for their own
+// readahead as they go through lines in order.
+//
+// It suits files much larger than memory, or storage where reading costs
+// more than waiting for it: searches read far less, which leaves the page
+// cache to pages that are actually used. When the file fits in memory, the
+// default is usually faster, as the kernel's readahead soon caches all of
+// it. It has no effect on data given by WithData, nor where the platform
+// offers no such advice.
+func WithRandomAccess(enable bool) Option {
+	return func(o *BSBF) {
+		o.randomAccess = enable
 	}
 }
 
@@ -258,7 +283,8 @@ func (b *BSBF) sortTo(path string, sizeFile int) error {
 	if err != nil {
 		return err
 	}
-	return sortSource(path, st.data, b.lineSep, sizeFile, b.keySepFunc, b.cmpFunc, prefix, suffix)
+	st.readAheadFrom(0)
+	return sortSourceReadAhead(path, st.data, b.lineSep, sizeFile, b.keySepFunc, b.cmpFunc, prefix, suffix, st.readAhead)
 }
 
 // trimmedParts returns what trimFunc cut off before and after data, which
@@ -405,6 +431,15 @@ func (b *BSBF) loadFile() error {
 	}
 	if b.trimFunc != nil {
 		st.data = b.trimFunc(data)
+	}
+	if m != nil && b.randomAccess {
+		adviseRandom(m)
+		// Advice needs data's place in the mapping, known only if it is
+		// a subslice.
+		if prefix, _, err := trimmedParts(st.raw, st.data); err == nil && len(st.data) != 0 {
+			st.adv = m
+			st.advOff = int64(len(prefix))
+		}
 	}
 
 	b.file = f

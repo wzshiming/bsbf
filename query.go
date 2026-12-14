@@ -20,9 +20,13 @@ func (b *BSBF) Range(begin, end []byte, fn func(*Iterator) bool) error {
 			ok bool
 		)
 		if begin == nil {
+			st.readAheadFrom(0)
 			it, ok = b.next(st, 0)
 		} else {
 			it, ok = b.seekIter(st, begin)
+			if ok {
+				st.readAheadFrom(it.r.Begin)
+			}
 		}
 		for ; ok; it, ok = b.next(st, it.r.End) {
 			it.kv.init()
@@ -69,7 +73,11 @@ func (b *BSBF) Prefix(prefix []byte, fn func(*Iterator) bool) error {
 // should go on to longer keys (fn did not stop it and lines remain), and
 // the length of the key that ended it.
 func (b *BSBF) scanPrefix(st *state, from, prefix []byte, fn func(*Iterator) bool) (int, bool) {
-	for it, ok := b.seekIter(st, from); ok; it, ok = b.next(st, it.r.End) {
+	it, ok := b.seekIter(st, from)
+	if ok {
+		st.readAheadFrom(it.r.Begin)
+	}
+	for ; ok; it, ok = b.next(st, it.r.End) {
 		it.kv.init()
 		if !bytes.HasPrefix(it.kv.key, prefix) {
 			return len(it.kv.key), true

@@ -120,6 +120,7 @@ func (b *BSBF) next(st *state, begin int64) (*Iterator, bool) {
 		return nil, false
 	}
 	end, contentEnd := seekLineAfter(data, b.bufSize, b.lineSep, begin)
+	st.readAhead(begin, end)
 
 	return &Iterator{
 		b:  b,
@@ -147,6 +148,7 @@ func (b *BSBF) previous(st *state, end int64) (*Iterator, bool) {
 		contentEnd -= int64(len(b.lineSep))
 	}
 	begin := seekLineBefore(data, b.bufSize, b.lineSep, contentEnd)
+	st.readAhead(end, begin)
 
 	return &Iterator{
 		b:  b,
