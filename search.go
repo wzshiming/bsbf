@@ -8,10 +8,12 @@ import (
 // searchCacheItem is a node of the cached bisection tree. The bisection is
 // deterministic, so the probe reached by a given path of left/right moves
 // always lands on the same line; children are filled lock-free.
+//
+// Nodes hold no value: only the line found needs one, so search splits
+// that line again rather than keeping a value for every node.
 type searchCacheItem struct {
 	Range Range
 	Key   []byte
-	Value []byte
 
 	left  atomic.Pointer[searchCacheItem]
 	right atomic.Pointer[searchCacheItem]
@@ -42,14 +44,13 @@ func (b *BSBF) search(st *state, key []byte) (Range, []byte, []byte, bool) {
 
 		if c == nil {
 			begin, end, content := seekLine(data, b.bufSize, b.lineSep, off)
-			k, v := b.keySepFunc(content)
+			k, _ := b.keySepFunc(content)
 			c = &searchCacheItem{
 				Range: Range{
 					Begin: begin,
 					End:   end,
 				},
-				Key:   k,
-				Value: v,
+				Key: k,
 			}
 
 			if slot != nil && (b.cacheLevel < 0 || level < b.cacheLevel) {
@@ -82,7 +83,13 @@ func (b *BSBF) search(st *state, key []byte) (Range, []byte, []byte, bool) {
 	if found == nil {
 		return Range{}, nil, nil, false
 	}
-	return found.Range, found.Key, found.Value, true
+	r := found.Range
+	contentEnd := r.End
+	if len(b.lineSep) != 0 && bytes.HasSuffix(data[:contentEnd], b.lineSep) {
+		contentEnd -= int64(len(b.lineSep))
+	}
+	_, v := b.keySepFunc(data[r.Begin:contentEnd])
+	return r, found.Key, v, true
 }
 
 // seekLineBefore returns the offset where the line containing off begins,

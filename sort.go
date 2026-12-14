@@ -65,7 +65,21 @@ type sorter struct {
 	tmpCacheKeyIndex []keyIndex
 	sortFiles        []*os.File
 	encBuf           []byte
+
+	// bw and zw are reused across runs: a gzip writer holds over 1 MB of
+	// compressor state.
+	bw *bufio.Writer
+	zw *gzip.Writer
 }
+
+// Buffer sizes for the run files. The merge holds a reader for every run
+// at once, so its buffers are kept small; the gzip reader adds its own
+// 32 KiB window.
+const (
+	runWriteBufSize  = 64 * 1024
+	runFileBufSize   = 16 * 1024
+	runRecordBufSize = 4 * 1024
+)
 
 // keyIndex points at a line's content in data, without its separator.
 type keyIndex struct {
@@ -149,11 +163,17 @@ func (s *sorter) saveFile() error {
 	// Track the file right away so cleanup removes it on any error below.
 	s.sortFiles = append(s.sortFiles, w)
 
-	bw := bufio.NewWriterSize(w, 256*1024)
-	enc, err := gzip.NewWriterLevel(bw, gzip.BestSpeed)
-	if err != nil {
-		return err
+	if s.bw == nil {
+		s.bw = bufio.NewWriterSize(w, runWriteBufSize)
+		s.zw, err = gzip.NewWriterLevel(s.bw, gzip.BestSpeed)
+		if err != nil {
+			return err
+		}
+	} else {
+		s.bw.Reset(w)
+		s.zw.Reset(s.bw)
 	}
+	bw, enc := s.bw, s.zw
 	for i := range s.tmpCacheKeyIndex {
 		s.encBuf, err = s.tmpCacheKeyIndex[i].Encode(enc, s.encBuf)
 		if err != nil {
@@ -174,6 +194,11 @@ func (s *sorter) saveFile() error {
 }
 
 func (s *sorter) sliceSort(sizeFile int) error {
+	// Allocate the index once: growing it by appending would briefly hold
+	// both the old and the new array. A line takes at least a separator,
+	// which bounds the count for small inputs.
+	s.tmpCacheKeyIndex = make([]keyIndex, 0, min(sizeFile, len(s.data)/len(s.lineSep)+1))
+
 	var line []byte
 	for off := 0; off != len(s.data); {
 		beginOff := off
@@ -257,12 +282,12 @@ func (s *sorter) mergeSort() (err error) {
 		if err != nil {
 			return err
 		}
-		gz, err := gzip.NewReader(bufio.NewReaderSize(f, 64*1024))
+		gz, err := gzip.NewReader(bufio.NewReaderSize(f, runFileBufSize))
 		if err != nil {
 			return err
 		}
 		item := &mergeItem{
-			reader: bufio.NewReaderSize(gz, 64*1024),
+			reader: bufio.NewReaderSize(gz, runRecordBufSize),
 			run:    i,
 		}
 		err = item.kv.Decode(item.reader)
@@ -273,7 +298,14 @@ func (s *sorter) mergeSort() (err error) {
 	}
 	heap.Init(h)
 
-	bw := bufio.NewWriterSize(w, 1024*1024)
+	// The compressor is no longer needed; reuse the write buffer.
+	s.zw = nil
+	bw := s.bw
+	if bw == nil {
+		bw = bufio.NewWriterSize(w, runWriteBufSize)
+	} else {
+		bw.Reset(w)
+	}
 	_, err = bw.Write(s.prefix)
 	if err != nil {
 		return err
