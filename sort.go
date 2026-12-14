@@ -21,7 +21,11 @@ func getLine(data []byte, off int, lineSep []byte) (int, []byte) {
 	return len(data), data[off:]
 }
 
-func sortSource(path string, data []byte, lineSep []byte, sizeFile int, keySep KeySepFunc, cmpFunc CmpFunc) error {
+// sortSource writes prefix, the lines of data sorted by key, then suffix to
+// path. Every line is terminated by lineSep, except that when a suffix follows
+// data that did not end with one, the last line is not, so no byte is added
+// between the sorted lines and the suffix.
+func sortSource(path string, data []byte, lineSep []byte, sizeFile int, keySep KeySepFunc, cmpFunc CmpFunc, prefix, suffix []byte) error {
 	if len(lineSep) == 0 {
 		return errors.New("bsbf: empty line separator")
 	}
@@ -31,6 +35,10 @@ func sortSource(path string, data []byte, lineSep []byte, sizeFile int, keySep K
 		keySep:  keySep,
 		path:    path,
 		data:    data,
+		prefix:  prefix,
+		suffix:  suffix,
+		terminateLast: len(suffix) == 0 || len(data) == 0 ||
+			bytes.HasSuffix(data, lineSep),
 	}
 	defer s.cleanup()
 
@@ -48,6 +56,11 @@ type sorter struct {
 	data    []byte
 	lineSep []byte
 	path    string
+
+	// prefix and suffix are written unchanged around the sorted lines.
+	prefix, suffix []byte
+	// terminateLast is whether the last sorted line gets a separator.
+	terminateLast bool
 
 	tmpCacheKeyIndex []keyIndex
 	sortFiles        []*os.File
@@ -261,15 +274,23 @@ func (s *sorter) mergeSort() (err error) {
 	heap.Init(h)
 
 	bw := bufio.NewWriterSize(w, 1024*1024)
-	for h.Len() != 0 {
+	_, err = bw.Write(s.prefix)
+	if err != nil {
+		return err
+	}
+	for first := true; h.Len() != 0; first = false {
 		item := h.items[0]
 
+		// Separators go before each line but the first, and after the last
+		// one only if terminateLast.
+		if !first {
+			_, err = bw.Write(s.lineSep)
+			if err != nil {
+				return err
+			}
+		}
 		r := item.kv.Range
 		_, err = bw.Write(s.data[r.Begin:r.End])
-		if err != nil {
-			return err
-		}
-		_, err = bw.Write(s.lineSep)
 		if err != nil {
 			return err
 		}
@@ -283,6 +304,16 @@ func (s *sorter) mergeSort() (err error) {
 			return err
 		}
 		heap.Fix(h, 0)
+	}
+	if len(s.sortFiles) != 0 && s.terminateLast {
+		_, err = bw.Write(s.lineSep)
+		if err != nil {
+			return err
+		}
+	}
+	_, err = bw.Write(s.suffix)
+	if err != nil {
+		return err
 	}
 
 	err = bw.Flush()

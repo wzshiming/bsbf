@@ -102,7 +102,7 @@ func BenchmarkSort(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		err := sortSource(out, data, lineSep, 1<<14, KeySeparator(keySep), Compare)
+		err := sortSource(out, data, lineSep, 1<<14, KeySeparator(keySep), Compare, nil, nil)
 		if err != nil {
 			b.Fatal(err)
 		}
