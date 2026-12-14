@@ -185,6 +185,12 @@ var ErrTrimNotSubslice = errors.New("bsbf: TrimFunc must return a subslice of it
 // Sort sorts the file in place by key, using external merge sort with
 // sizeFile lines per intermediate chunk. Searches keep being served from the
 // old contents until the sorted file replaces it.
+//
+// Memory use is about sizeFile index entries. When the file has more than
+// sizeFile lines, the sorted chunks are written to temporary run files next
+// to the file and merged, reading and writing sequentially; the runs need
+// about as much free space as the file, on top of the sorted copy itself.
+// The sort is stable: lines with equal keys keep their order.
 func (b *BSBF) Sort(sizeFile int) error {
 	if b.static {
 		return ErrNoPath
