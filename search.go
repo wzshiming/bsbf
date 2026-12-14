@@ -2,55 +2,86 @@ package bsbf
 
 import (
 	"bytes"
+	"sync/atomic"
 )
 
+// searchCacheItem is a node of the cached bisection tree. The bisection is
+// deterministic, so the probe reached by a given path of left/right moves
+// always lands on the same line; children are filled lock-free.
 type searchCacheItem struct {
 	Range Range
 	Key   []byte
 	Value []byte
+
+	left  atomic.Pointer[searchCacheItem]
+	right atomic.Pointer[searchCacheItem]
 }
 
-func (b *BSBF) search(key []byte) (Range, []byte, []byte, bool, error) {
+// search returns the first line whose key equals key. It must be called with
+// the read lock held.
+func (b *BSBF) search(key []byte) (Range, []byte, []byte, bool) {
 	i, j := int64(0), int64(len(b.data))
 
-	for cacheLevel := 0; i < j; cacheLevel++ {
-		off := int64(uint(i+j) >> 1)
+	var slot *atomic.Pointer[searchCacheItem]
+	if b.cacheLevel != 0 {
+		slot = &b.cacheRoot
+	}
 
-		var c *searchCacheItem
-		if b.cache != nil {
-			c, _ = b.cache[off]
+	var (
+		found *searchCacheItem
+		c     *searchCacheItem
+	)
+	for level := 0; i < j; level++ {
+		off := int64(uint64(i+j) >> 1)
+
+		c = nil
+		if slot != nil {
+			c = slot.Load()
 		}
 
 		if c == nil {
 			begin, end, content := seekLine(b.data, b.bufSize, b.lineSep, off)
-
 			k, v := b.keySepFunc(content)
-
-			rg := Range{
-				Begin: begin,
-				End:   end,
-			}
 			c = &searchCacheItem{
-				Range: rg,
+				Range: Range{
+					Begin: begin,
+					End:   end,
+				},
 				Key:   k,
 				Value: v,
 			}
 
-			if b.cache != nil && (b.cacheLevel < 0 || cacheLevel < b.cacheLevel) {
-				b.cache[off] = c
+			if slot != nil && (b.cacheLevel < 0 || level < b.cacheLevel) {
+				if !slot.CompareAndSwap(nil, c) {
+					c = slot.Load()
+				}
+			} else {
+				// Not cached, so neither are its descendants.
+				slot = nil
 			}
 		}
 
-		switch b.cmpFunc(key, c.Key) {
-		case 1:
+		cmp := b.cmpFunc(key, c.Key)
+		if cmp > 0 {
 			i = c.Range.End
-		case -1:
+			if slot != nil {
+				slot = &c.right
+			}
+		} else {
+			// Keep looking left for an earlier line with an equal key.
+			if cmp == 0 {
+				found = c
+			}
 			j = c.Range.Begin
-		default:
-			return c.Range, c.Key, c.Value, true, nil
+			if slot != nil {
+				slot = &c.left
+			}
 		}
 	}
-	return Range{}, nil, nil, false, nil
+	if found == nil {
+		return Range{}, nil, nil, false
+	}
+	return found.Range, found.Key, found.Value, true
 }
 
 // seekLineBefore returns the offset where the line containing off begins,

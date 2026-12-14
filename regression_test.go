@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -366,5 +367,123 @@ func TestSearchEmptyLines(t *testing.T) {
 		if _, ok := mustSearch(t, b, k); !ok {
 			t.Fatalf("expected %s", k)
 		}
+	}
+}
+
+func TestSearchDuplicatesReturnsFirst(t *testing.T) {
+	var buf strings.Builder
+	want := map[string][]string{}
+	for i := 0; i < 30; i++ {
+		k := fmt.Sprintf("%02d", i)
+		for d := 0; d <= i%5; d++ {
+			v := fmt.Sprintf("%s-%d", k, d)
+			want[k] = append(want[k], v)
+			fmt.Fprintf(&buf, "%s %s\n", k, v)
+		}
+	}
+	data := []byte(buf.String())
+
+	for _, cacheLevel := range []int{0, 3, -1} {
+		b := NewBSBF(WithData(data), WithCacheLevel(cacheLevel))
+		// Twice, so the second round is served from the cache.
+		for round := 0; round < 2; round++ {
+			for k, vs := range want {
+				iter, ok, err := b.Search([]byte(k))
+				if err != nil || !ok {
+					t.Fatalf("search %s: %v %v", k, ok, err)
+				}
+				var got []string
+				for ; ok && string(iter.Key()) == k; iter, ok = iter.Next() {
+					got = append(got, string(iter.Value()))
+				}
+				if !slices.Equal(got, vs) {
+					t.Fatalf("cache %d: %s = %v, want %v", cacheLevel, k, got, vs)
+				}
+			}
+		}
+		if _, ok := mustSearch(t, b, "99"); ok {
+			t.Fatal("unexpected hit")
+		}
+	}
+}
+
+func TestIteratorInvalidatedByReload(t *testing.T) {
+	b := NewBSBF(WithPath(writeFile(t, "a 1\nb 2\n")))
+	defer b.Close()
+	iter, ok, err := b.Search([]byte("a"))
+	if err != nil || !ok {
+		t.Fatal("expected a")
+	}
+	if err := b.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := iter.Next(); ok {
+		t.Fatal("Next on a stale iterator must report false")
+	}
+	if _, ok := iter.Previous(); ok {
+		t.Fatal("Previous on a stale iterator must report false")
+	}
+}
+
+func TestConcurrentSearchReloadSort(t *testing.T) {
+	var buf strings.Builder
+	for i := 999; i >= 0; i-- {
+		fmt.Fprintf(&buf, "%d v%d\n", i, i)
+	}
+	p := writeFile(t, buf.String())
+	b := NewBSBF(WithPath(p), WithCacheLevel(-1))
+	defer b.Close()
+	if err := b.Sort(100); err != nil {
+		t.Fatal(err)
+	}
+
+	stop := make(chan struct{})
+	errs := make(chan error, 8)
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for n := g; ; n += 4 {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				k := strconv.Itoa(n % 1000)
+				iter, ok, err := b.Search([]byte(k))
+				if err != nil {
+					errs <- err
+					return
+				}
+				if !ok {
+					errs <- fmt.Errorf("key %s not found", k)
+					return
+				}
+				// May be invalidated concurrently; must not crash.
+				iter.Next()
+				iter.Previous()
+			}
+		}(g)
+	}
+
+	for i := 0; i < 20; i++ {
+		var err error
+		if i%2 == 0 {
+			err = b.Reload()
+		} else {
+			err = b.Sort(100)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.First()
+		b.Last()
+	}
+	close(stop)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
 	}
 }

@@ -31,11 +31,13 @@ func (k *keyAndValue) Value() []byte {
 }
 
 // Iterator points at one line. Its Range covers the line including its
-// trailing separator, if any.
+// trailing separator, if any. It is invalidated when the BSBF's mapping is
+// replaced by Close, Reload or Sort.
 type Iterator struct {
-	b  *BSBF
-	r  Range
-	kv keyAndValue
+	b   *BSBF
+	gen uint64
+	r   Range
+	kv  keyAndValue
 }
 
 func (i *Iterator) Range() Range {
@@ -50,12 +52,33 @@ func (i *Iterator) Value() []byte {
 	return i.kv.Value()
 }
 
+// Next returns the line after i. It reports false at the end of the data or
+// if i has been invalidated.
 func (i *Iterator) Next() (*Iterator, bool) {
-	return i.b.next(i.r.End)
+	b := i.b
+	b.mut.RLock()
+	defer b.mut.RUnlock()
+	if !i.valid() {
+		return nil, false
+	}
+	return b.next(i.r.End)
 }
 
+// Previous returns the line before i. It reports false at the start of the
+// data or if i has been invalidated.
 func (i *Iterator) Previous() (*Iterator, bool) {
-	return i.b.previous(i.r.Begin)
+	b := i.b
+	b.mut.RLock()
+	defer b.mut.RUnlock()
+	if !i.valid() {
+		return nil, false
+	}
+	return b.previous(i.r.Begin)
+}
+
+// valid must be called with the read lock held.
+func (i *Iterator) valid() bool {
+	return i.b.static || (i.b.loaded && i.gen == i.b.gen)
 }
 
 // next returns the line starting at begin.
@@ -66,7 +89,8 @@ func (b *BSBF) next(begin int64) (*Iterator, bool) {
 	end, contentEnd := seekLineAfter(b.data, b.bufSize, b.lineSep, begin)
 
 	return &Iterator{
-		b: b,
+		b:   b,
+		gen: b.gen,
 		r: Range{
 			Begin: begin,
 			End:   end,
@@ -91,7 +115,8 @@ func (b *BSBF) previous(end int64) (*Iterator, bool) {
 	begin := seekLineBefore(b.data, b.bufSize, b.lineSep, contentEnd)
 
 	return &Iterator{
-		b: b,
+		b:   b,
+		gen: b.gen,
 		r: Range{
 			Begin: begin,
 			End:   end,
@@ -106,21 +131,19 @@ func (b *BSBF) previous(end int64) (*Iterator, bool) {
 // First returns the first line. It reports false if there is none or the
 // file cannot be loaded.
 func (b *BSBF) First() (*Iterator, bool) {
-	b.mut.Lock()
-	defer b.mut.Unlock()
-	if b.loadFile() != nil {
+	if b.rlockLoaded() != nil {
 		return nil, false
 	}
+	defer b.mut.RUnlock()
 	return b.next(0)
 }
 
 // Last returns the last line. It reports false if there is none or the
 // file cannot be loaded.
 func (b *BSBF) Last() (*Iterator, bool) {
-	b.mut.Lock()
-	defer b.mut.Unlock()
-	if b.loadFile() != nil {
+	if b.rlockLoaded() != nil {
 		return nil, false
 	}
+	defer b.mut.RUnlock()
 	return b.previous(int64(len(b.data)))
 }
