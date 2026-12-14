@@ -31,17 +31,24 @@ func getLine(data []byte, off int, lineSep []byte) (int, []byte) {
 // the output sequentially, never going back to data, so a file much larger
 // than memory is not read at random.
 func sortSource(path string, data []byte, lineSep []byte, sizeFile int, keySep KeySepFunc, cmpFunc CmpFunc, prefix, suffix []byte) error {
+	return sortSourceReadAhead(path, data, lineSep, sizeFile, keySep, cmpFunc, prefix, suffix, nil)
+}
+
+// sortSourceReadAhead is sortSource calling readAhead(prev, cur), if not
+// nil, as its scan of data moves from offset prev to cur.
+func sortSourceReadAhead(path string, data []byte, lineSep []byte, sizeFile int, keySep KeySepFunc, cmpFunc CmpFunc, prefix, suffix []byte, readAhead func(prev, cur int64)) error {
 	if len(lineSep) == 0 {
 		return errors.New("bsbf: empty line separator")
 	}
 	s := sorter{
-		cmpFunc: cmpFunc,
-		lineSep: lineSep,
-		keySep:  keySep,
-		path:    path,
-		data:    data,
-		prefix:  prefix,
-		suffix:  suffix,
+		cmpFunc:   cmpFunc,
+		lineSep:   lineSep,
+		keySep:    keySep,
+		path:      path,
+		data:      data,
+		prefix:    prefix,
+		suffix:    suffix,
+		readAhead: readAhead,
 		terminateLast: len(suffix) == 0 || len(data) == 0 ||
 			bytes.HasSuffix(data, lineSep),
 	}
@@ -60,6 +67,8 @@ type sorter struct {
 	prefix, suffix []byte
 	// terminateLast is whether the last sorted line gets a separator.
 	terminateLast bool
+	// readAhead, if not nil, is told how the scan of data moves.
+	readAhead func(prev, cur int64)
 
 	index []keyIndex
 	// runs are the sorted run files not merged yet, in input order.
@@ -110,6 +119,9 @@ func (s *sorter) sort(sizeFile int) error {
 	for off := 0; off != len(s.data); {
 		beginOff := off
 		off, line = getLine(s.data, off, s.lineSep)
+		if s.readAhead != nil {
+			s.readAhead(int64(beginOff), int64(off))
+		}
 
 		// Only the content is recorded; the separator is re-added on output,
 		// so a last line without one still ends up terminated.
@@ -165,9 +177,10 @@ func (s *sorter) sort(sizeFile int) error {
 // sortIndex sorts the index by key, keeping lines with equal keys in input
 // order. Lines are indexed in input order, so their offsets break ties: an
 // unstable O(n log n) sort then gives a stable result, which is much faster
-// than slices.SortStableFunc's O(n log² n) in-place merging.
+// than slices.SortStableFunc's O(n log² n) in-place merging. The sort runs on
+// every CPU, in place, so it takes no more memory than the index.
 func (s *sorter) sortIndex() {
-	slices.SortFunc(s.index, func(a, b keyIndex) int {
+	parallelSortFunc(s.index, func(a, b keyIndex) int {
 		if c := s.cmpFunc(a.Key, b.Key); c != 0 {
 			return c
 		}
