@@ -37,9 +37,12 @@ type TrimFunc func(a []byte) []byte
 // return nil, and any key or value slice obtained before must no longer be
 // used.
 type BSBF struct {
-	cmpFunc    CmpFunc
-	keySepFunc KeySepFunc
-	trimFunc   TrimFunc
+	cmpFunc CmpFunc
+	// lengthFirst is whether cmpFunc is Compare, which orders keys by
+	// length first; Prefix depends on it.
+	lengthFirst bool
+	keySepFunc  KeySepFunc
+	trimFunc    TrimFunc
 
 	path string
 
@@ -156,6 +159,7 @@ func NewBSBF(opts ...Option) *BSBF {
 	if b.bufSize <= 0 {
 		b.bufSize = 2 * 1024
 	}
+	b.lengthFirst = isCompare(b.cmpFunc)
 
 	// Data given directly (or no path at all) is static: it is never
 	// loaded from, reloaded from or closed against a file.
@@ -411,13 +415,23 @@ func (b *BSBF) loadFile() error {
 // Search returns an iterator at the first line whose key equals key.
 // Use Next on it to visit further lines with the same key.
 func (b *BSBF) Search(key []byte) (*Iterator, bool, error) {
+	return b.find(key, true)
+}
+
+// Seek returns an iterator at the first line whose key is not less than
+// key, by the BSBF's CmpFunc. It reports false if every key is less.
+func (b *BSBF) Seek(key []byte) (*Iterator, bool, error) {
+	return b.find(key, false)
+}
+
+func (b *BSBF) find(key []byte, exact bool) (*Iterator, bool, error) {
 	st, c, err := b.acquire()
 	if err != nil {
 		return nil, false, err
 	}
 	defer b.rd.leave(c)
 
-	r, k, v, ok := b.search(st, key)
+	r, k, v, ok := b.seek(st, key, exact)
 	if !ok {
 		return nil, false, nil
 	}

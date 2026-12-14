@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"flag"
 	"fmt"
 	"io"
@@ -10,11 +11,14 @@ import (
 	"github.com/wzshiming/bsbf"
 )
 
-const usage = `usage: bsbf [flags] <command> <FILE> [key]
+const usage = `usage: bsbf [flags] <command> <FILE> [args]
 
 commands:
-  sort <FILE>        sort FILE in place by key
-  get  <FILE> <key>  print the values of every line whose key is <key>
+  sort   <FILE>                sort FILE in place by key
+  get    <FILE> <key>          print the values of every line whose key is <key>
+  range  <FILE> <begin> <end>  print every line with begin <= key < end;
+                               an empty begin or end leaves that side open
+  prefix <FILE> <prefix>       print every line whose key starts with <prefix>
 
 flags:
 `
@@ -61,14 +65,20 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fs.Usage()
 			return exitUsage
 		}
-	case "get":
-		if len(args) != 3 {
+	case "get", "prefix", "range":
+		want := 3
+		if command == "range" {
+			want = 4
+		}
+		if len(args) != want {
 			fs.Usage()
 			return exitUsage
 		}
-		if *k != "" && strings.Contains(args[2], *k) {
-			fmt.Fprintf(stderr, "bsbf: key must not contain the key separator %q\n", *k)
-			return exitUsage
+		for _, key := range args[2:] {
+			if *k != "" && strings.Contains(key, *k) {
+				fmt.Fprintf(stderr, "bsbf: key must not contain the key separator %q\n", *k)
+				return exitUsage
+			}
 		}
 	default:
 		fmt.Fprintf(stderr, "bsbf: unknown command %q\n", command)
@@ -105,6 +115,49 @@ func run(args []string, stdout, stderr io.Writer) int {
 			stdout.Write(iter.Value())
 			io.WriteString(stdout, "\n")
 		}
+	case "range", "prefix":
+		w := bufio.NewWriter(stdout)
+		found := false
+		var werr error
+		print := func(it *bsbf.Iterator) bool {
+			found = true
+			// Print the line as key, separator, value.
+			w.Write(it.Key())
+			if v := it.Value(); v != nil {
+				w.WriteString(*k)
+				w.Write(v)
+			}
+			_, werr = w.WriteString(*l)
+			return werr == nil
+		}
+		var err error
+		if command == "prefix" {
+			err = bs.Prefix([]byte(args[2]), print)
+		} else {
+			err = bs.Range(bound(args[2]), bound(args[3]), print)
+		}
+		if err == nil {
+			err = werr
+		}
+		if err == nil {
+			err = w.Flush()
+		}
+		if err != nil {
+			fmt.Fprintln(stderr, "bsbf:", err)
+			return exitError
+		}
+		if !found {
+			fmt.Fprintln(stderr, "bsbf: no matching lines")
+			return exitNotFound
+		}
 	}
 	return exitOK
+}
+
+// bound turns a range bound argument into a key, with an empty one open.
+func bound(s string) []byte {
+	if s == "" {
+		return nil
+	}
+	return []byte(s)
 }

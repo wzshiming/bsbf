@@ -19,9 +19,12 @@ type searchCacheItem struct {
 	right atomic.Pointer[searchCacheItem]
 }
 
-// search returns the first line of st whose key equals key. The caller
-// must be registered as a reader.
-func (b *BSBF) search(st *state, key []byte) (Range, []byte, []byte, bool) {
+// seek returns the first line of st whose key is not less than key, with
+// its key and value; if exact, only a line whose key equals key. On sorted
+// data both are the same line when it exists; an exact seek also finds
+// lines the bisection happens to pass in unsorted data. The caller must be
+// registered as a reader.
+func (b *BSBF) seek(st *state, key []byte, exact bool) (Range, []byte, []byte, bool) {
 	data := st.data
 	i, j := int64(0), int64(len(data))
 
@@ -70,8 +73,8 @@ func (b *BSBF) search(st *state, key []byte) (Range, []byte, []byte, bool) {
 				slot = &c.right
 			}
 		} else {
-			// Keep looking left for an earlier line with an equal key.
-			if cmp == 0 {
+			// c is a candidate; keep looking left for an earlier one.
+			if !exact || cmp == 0 {
 				found = c
 			}
 			j = c.Range.Begin
