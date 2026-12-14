@@ -3,7 +3,7 @@ package bsbf
 import (
 	"bufio"
 	"bytes"
-	"container/heap"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -162,9 +162,16 @@ func (s *sorter) sort(sizeFile int) error {
 	})
 }
 
+// sortIndex sorts the index by key, keeping lines with equal keys in input
+// order. Lines are indexed in input order, so their offsets break ties: an
+// unstable O(n log n) sort then gives a stable result, which is much faster
+// than slices.SortStableFunc's O(n log² n) in-place merging.
 func (s *sorter) sortIndex() {
-	slices.SortStableFunc(s.index, func(a, b keyIndex) int {
-		return s.cmpFunc(a.Key, b.Key)
+	slices.SortFunc(s.index, func(a, b keyIndex) int {
+		if c := s.cmpFunc(a.Key, b.Key); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Range.Begin, b.Range.Begin)
 	})
 }
 
@@ -312,9 +319,6 @@ type runReader struct {
 	r    *bufio.Reader
 	line []byte
 	key  []byte
-	// run is the position of the run in input order; ties are broken by it
-	// so equal keys keep their original order.
-	run int
 }
 
 // next reads the next record, reusing the line buffer. It returns io.EOF
@@ -341,73 +345,128 @@ func unexpectedEOF(err error) error {
 	return err
 }
 
-type mergeHeap struct {
-	items   []*runReader
+// loserTree picks the smallest current line among runs. Each internal node
+// keeps the loser of the match played there and the overall winner is kept
+// at the root, so replacing the winner costs one match per level, log2(k)
+// comparisons, against about twice as many for a binary heap.
+type loserTree struct {
+	runs []*runReader
+	// done marks exhausted runs, which lose every match.
+	done    []bool
 	cmpFunc CmpFunc
+	// size is the number of leaves, len(runs) rounded up to a power of two;
+	// leaves past len(runs) are padding and always done.
+	size int
+	// tree[0] is the winner; tree[n], for n in [1, size), is the loser of
+	// node n, whose children are 2n and 2n+1, leaf i being node size+i.
+	tree []int
 }
 
-func (h *mergeHeap) Len() int { return len(h.items) }
-
-func (h *mergeHeap) Less(i, j int) bool {
-	c := h.cmpFunc(h.items[i].key, h.items[j].key)
-	if c != 0 {
+// beats reports whether run a's line goes before run b's. Ties are broken by
+// run index, which is input order, so the merge is stable.
+func (t *loserTree) beats(a, b int) bool {
+	if t.done[a] {
+		return false
+	}
+	if t.done[b] {
+		return true
+	}
+	if c := t.cmpFunc(t.runs[a].key, t.runs[b].key); c != 0 {
 		return c < 0
 	}
-	return h.items[i].run < h.items[j].run
+	return a < b
 }
 
-func (h *mergeHeap) Swap(i, j int) { h.items[i], h.items[j] = h.items[j], h.items[i] }
+func newLoserTree(runs []*runReader, done []bool, cmpFunc CmpFunc) *loserTree {
+	size := 1
+	for size < len(runs) {
+		size <<= 1
+	}
+	for len(done) < size {
+		done = append(done, true)
+	}
+	t := &loserTree{
+		runs:    runs,
+		done:    done,
+		cmpFunc: cmpFunc,
+		size:    size,
+		tree:    make([]int, size),
+	}
+	// Play every match bottom-up, keeping the winners of each level.
+	winners := make([]int, 2*size)
+	for i := range size {
+		winners[size+i] = i
+	}
+	for n := size - 1; n >= 1; n-- {
+		a, b := winners[2*n], winners[2*n+1]
+		if t.beats(b, a) {
+			a, b = b, a
+		}
+		winners[n], t.tree[n] = a, b
+	}
+	t.tree[0] = winners[1]
+	return t
+}
 
-func (h *mergeHeap) Push(x any) { h.items = append(h.items, x.(*runReader)) }
+// winner returns the run holding the smallest line, or -1 once every run is
+// exhausted.
+func (t *loserTree) winner() int {
+	w := t.tree[0]
+	if t.done[w] {
+		return -1
+	}
+	return w
+}
 
-func (h *mergeHeap) Pop() any {
-	n := len(h.items)
-	x := h.items[n-1]
-	h.items = h.items[:n-1]
-	return x
+// replay updates the tree after the winner's line changed, replaying its
+// matches up to the root.
+func (t *loserTree) replay() {
+	w := t.tree[0]
+	for n := (t.size + w) >> 1; n >= 1; n >>= 1 {
+		if t.beats(t.tree[n], w) {
+			t.tree[n], w = w, t.tree[n]
+		}
+	}
+	t.tree[0] = w
 }
 
 // merge emits the lines of runs in key order.
 func (s *sorter) merge(runs []*os.File, emit func([]byte) error) error {
-	h := &mergeHeap{
-		items:   make([]*runReader, 0, len(runs)),
-		cmpFunc: s.cmpFunc,
-	}
+	readers := make([]*runReader, len(runs))
+	done := make([]bool, len(runs))
 	for i, f := range runs {
 		_, err := f.Seek(0, io.SeekStart)
 		if err != nil {
 			return err
 		}
 		rr := &runReader{
-			r:   bufio.NewReaderSize(f, runReadBufSize),
-			run: i,
+			r: bufio.NewReaderSize(f, runReadBufSize),
 		}
+		readers[i] = rr
 		err = rr.next(s.keySep)
 		if err == io.EOF {
+			done[i] = true
 			continue
 		}
 		if err != nil {
 			return err
 		}
-		h.items = append(h.items, rr)
 	}
-	heap.Init(h)
+	t := newLoserTree(readers, done, s.cmpFunc)
 
-	for h.Len() != 0 {
-		rr := h.items[0]
+	for w := t.winner(); w >= 0; w = t.winner() {
+		rr := readers[w]
 		err := emit(rr.line)
 		if err != nil {
 			return err
 		}
 		err = rr.next(s.keySep)
 		if err == io.EOF {
-			heap.Pop(h)
-			continue
-		}
-		if err != nil {
+			t.done[w] = true
+		} else if err != nil {
 			return err
 		}
-		heap.Fix(h, 0)
+		t.replay()
 	}
 	return nil
 }
