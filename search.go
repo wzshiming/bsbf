@@ -17,14 +17,15 @@ type searchCacheItem struct {
 	right atomic.Pointer[searchCacheItem]
 }
 
-// search returns the first line whose key equals key. It must be called with
-// the read lock held.
-func (b *BSBF) search(key []byte) (Range, []byte, []byte, bool) {
-	i, j := int64(0), int64(len(b.data))
+// search returns the first line of st whose key equals key. The caller
+// must be registered as a reader.
+func (b *BSBF) search(st *state, key []byte) (Range, []byte, []byte, bool) {
+	data := st.data
+	i, j := int64(0), int64(len(data))
 
 	var slot *atomic.Pointer[searchCacheItem]
 	if b.cacheLevel != 0 {
-		slot = &b.cacheRoot
+		slot = &st.cacheRoot
 	}
 
 	var (
@@ -40,7 +41,7 @@ func (b *BSBF) search(key []byte) (Range, []byte, []byte, bool) {
 		}
 
 		if c == nil {
-			begin, end, content := seekLine(b.data, b.bufSize, b.lineSep, off)
+			begin, end, content := seekLine(data, b.bufSize, b.lineSep, off)
 			k, v := b.keySepFunc(content)
 			c = &searchCacheItem{
 				Range: Range{
