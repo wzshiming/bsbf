@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 
@@ -26,9 +27,13 @@ type TrimFunc func(a []byte) []byte
 // sorted by key.
 //
 // It is safe for concurrent use. Iterators, and the keys and values they
-// return, point into the current mapping of the file: they become invalid
-// once Close, Reload or Sort replaces it, after which Next and Previous
-// report false and Key/Value must no longer be used.
+// return, point into the mapping of the file they were read from.
+//
+// Reload and Sort replace that mapping but keep the old one mapped, so keys
+// and values already obtained stay readable; Next and Previous on an older
+// iterator report false. Close releases every mapping, current and old: after
+// it Key and Value on older iterators return nil, and any key or value slice
+// obtained before must no longer be used.
 type BSBF struct {
 	cmpFunc    CmpFunc
 	keySepFunc KeySepFunc
@@ -46,9 +51,15 @@ type BSBF struct {
 	cacheRoot  atomic.Pointer[searchCacheItem]
 	cacheLevel int
 
-	mmap mmap.MMap
 	file *os.File
+	// raw is the whole loaded file; data is raw after trimFunc.
+	raw  []byte
 	data []byte
+
+	// cur is the current file mapping; retired holds mappings replaced by
+	// Reload or Sort, which stay mapped until Close.
+	cur     *mapping
+	retired []*mapping
 
 	// static is true when data was given directly instead of loaded from path.
 	static bool
@@ -115,8 +126,19 @@ func WithData(data []byte) Option {
 	}
 }
 
+// mapping is one memory mapping of the file.
+type mapping struct {
+	mm mmap.MMap
+	// released is set once mm has been unmapped.
+	released atomic.Bool
+}
+
 // ErrNoPath is returned by Sort when the BSBF was not created from a file.
 var ErrNoPath = errors.New("bsbf: no file path, nothing to sort")
+
+// ErrTrimNotSubslice is returned by Sort when the TrimFunc did not return a
+// subslice of its input, so the trimmed-off parts cannot be preserved.
+var ErrTrimNotSubslice = errors.New("bsbf: TrimFunc must return a subslice of its input to sort")
 
 func NewBSBF(opts ...Option) *BSBF {
 	b := &BSBF{
@@ -184,12 +206,16 @@ func (b *BSBF) Sort(sizeFile int) error {
 	b.mut.Lock()
 	defer b.mut.Unlock()
 
-	err = b.close()
+	err = b.retire()
 	if err != nil {
 		return err
 	}
 
-	return os.Rename(newFile, b.path)
+	err = os.Rename(newFile, b.path)
+	if err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(b.path))
 }
 
 // sortTo writes the sorted contents to path, holding the read lock only.
@@ -199,7 +225,26 @@ func (b *BSBF) sortTo(path string, sizeFile int) error {
 		return err
 	}
 	defer b.mut.RUnlock()
-	return sortSource(path, b.data, b.lineSep, sizeFile, b.keySepFunc, b.cmpFunc)
+
+	prefix, suffix, err := trimmedParts(b.raw, b.data)
+	if err != nil {
+		return err
+	}
+	return sortSource(path, b.data, b.lineSep, sizeFile, b.keySepFunc, b.cmpFunc, prefix, suffix)
+}
+
+// trimmedParts returns what trimFunc cut off before and after data, which
+// must be a subslice of raw.
+func trimmedParts(raw, data []byte) ([]byte, []byte, error) {
+	if len(data) == 0 {
+		// Nothing to reorder: keep the whole file as it is.
+		return raw, nil, nil
+	}
+	off := cap(raw) - cap(data)
+	if off < 0 || off+len(data) > len(raw) || &raw[off] != &data[0] {
+		return nil, nil, ErrTrimNotSubslice
+	}
+	return raw[:off], raw[off+len(data):], nil
 }
 
 // Reload drops the current mapping and maps the file again.
@@ -210,14 +255,15 @@ func (b *BSBF) Reload() error {
 		return nil
 	}
 
-	err := b.close()
+	err := b.retire()
 	if err != nil {
 		return err
 	}
 	return b.loadFile()
 }
 
-// Close releases the file mapping. A later Search maps the file again.
+// Close releases every file mapping, including those kept by Reload and
+// Sort. A later Search maps the file again.
 func (b *BSBF) Close() error {
 	b.mut.Lock()
 	defer b.mut.Unlock()
@@ -226,25 +272,43 @@ func (b *BSBF) Close() error {
 
 // close must be called with b.mut held.
 func (b *BSBF) close() error {
+	err := b.retire()
+
+	var errs []error
+	errs = append(errs, err)
+	for _, m := range b.retired {
+		m.released.Store(true)
+		if m.mm != nil {
+			errs = append(errs, m.mm.Unmap())
+		}
+	}
+	b.retired = nil
+	return errors.Join(errs...)
+}
+
+// retire drops the current mapping without unmapping it, so keys and values
+// already handed out stay readable until close. It must be called with b.mut
+// held.
+func (b *BSBF) retire() error {
 	if b.static || !b.loaded {
 		return nil
 	}
 
+	b.raw = nil
 	b.data = nil
 	b.loaded = false
 	b.gen++
 	b.resetCache()
 
-	var errs []error
-	if b.mmap != nil {
-		errs = append(errs, b.mmap.Unmap())
-		b.mmap = nil
-	}
+	b.retired = append(b.retired, b.cur)
+	b.cur = nil
+
+	var err error
 	if b.file != nil {
-		errs = append(errs, b.file.Close())
+		err = b.file.Close()
 		b.file = nil
 	}
-	return errors.Join(errs...)
+	return err
 }
 
 func (b *BSBF) resetCache() {
@@ -303,13 +367,14 @@ func (b *BSBF) loadFile() error {
 		data = []byte{}
 	}
 
+	b.raw = data
 	if b.trimFunc != nil {
 		data = b.trimFunc(data)
 	}
 
 	b.data = data
 	b.file = f
-	b.mmap = m
+	b.cur = &mapping{mm: m}
 	b.loaded = true
 	b.resetCache()
 	return nil
@@ -330,6 +395,7 @@ func (b *BSBF) Search(key []byte) (*Iterator, bool, error) {
 	}
 	iter := &Iterator{
 		b:   b,
+		m:   b.cur,
 		gen: b.gen,
 		r:   r,
 		kv: keyAndValue{
@@ -338,4 +404,21 @@ func (b *BSBF) Search(key []byte) (*Iterator, bool, error) {
 		},
 	}
 	return iter, true, nil
+}
+
+// syncDir flushes a directory so a rename into it survives a crash.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	if cerr := d.Close(); err == nil {
+		err = cerr
+	}
+	if runtime.GOOS == "windows" {
+		// Directories cannot be synced on Windows.
+		return nil
+	}
+	return err
 }

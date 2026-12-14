@@ -20,21 +20,14 @@ func (k *keyAndValue) init() {
 	k.raw = nil
 }
 
-func (k *keyAndValue) Key() []byte {
-	k.init()
-	return k.key
-}
-
-func (k *keyAndValue) Value() []byte {
-	k.init()
-	return k.value
-}
-
 // Iterator points at one line. Its Range covers the line including its
-// trailing separator, if any. It is invalidated when the BSBF's mapping is
-// replaced by Close, Reload or Sort.
+// trailing separator, if any. Next and Previous stop working once the BSBF's
+// mapping is replaced by Close, Reload or Sort; Key and Value keep working
+// until Close, after which they return nil.
 type Iterator struct {
-	b   *BSBF
+	b *BSBF
+	// m is the mapping the line was read from; nil for static data.
+	m   *mapping
 	gen uint64
 	r   Range
 	kv  keyAndValue
@@ -44,12 +37,41 @@ func (i *Iterator) Range() Range {
 	return i.r
 }
 
+// Key returns the line's key, or nil if the BSBF has been closed since.
 func (i *Iterator) Key() []byte {
-	return i.kv.Key()
+	if !i.load() {
+		return nil
+	}
+	return i.kv.key
 }
 
+// Value returns the line's value, or nil if the BSBF has been closed since.
 func (i *Iterator) Value() []byte {
-	return i.kv.Value()
+	if !i.load() {
+		return nil
+	}
+	return i.kv.value
+}
+
+// load splits the line into key and value if not done yet, and reports
+// whether its mapping is still readable.
+func (i *Iterator) load() bool {
+	if i.m == nil {
+		i.kv.init()
+		return true
+	}
+	if i.kv.raw == nil {
+		return !i.m.released.Load()
+	}
+	// Splitting reads the mapping: hold the lock so Close cannot unmap it
+	// meanwhile.
+	i.b.mut.RLock()
+	defer i.b.mut.RUnlock()
+	if i.m.released.Load() {
+		return false
+	}
+	i.kv.init()
+	return true
 }
 
 // Next returns the line after i. It reports false at the end of the data or
@@ -90,6 +112,7 @@ func (b *BSBF) next(begin int64) (*Iterator, bool) {
 
 	return &Iterator{
 		b:   b,
+		m:   b.cur,
 		gen: b.gen,
 		r: Range{
 			Begin: begin,
@@ -116,6 +139,7 @@ func (b *BSBF) previous(end int64) (*Iterator, bool) {
 
 	return &Iterator{
 		b:   b,
+		m:   b.cur,
 		gen: b.gen,
 		r: Range{
 			Begin: begin,

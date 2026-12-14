@@ -460,8 +460,15 @@ func TestConcurrentSearchReloadSort(t *testing.T) {
 					errs <- fmt.Errorf("key %s not found", k)
 					return
 				}
-				// May be invalidated concurrently; must not crash.
-				iter.Next()
+				// May be invalidated concurrently; must not crash, and
+				// the line already found must stay readable.
+				if v := iter.Value(); string(v) != "v"+k {
+					errs <- fmt.Errorf("key %s: value %q", k, v)
+					return
+				}
+				if next, ok := iter.Next(); ok {
+					next.Key()
+				}
 				iter.Previous()
 			}
 		}(g)
